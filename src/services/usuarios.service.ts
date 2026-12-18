@@ -1,83 +1,131 @@
+import bcrypt from 'bcryptjs';
 import * as db from '../db';
-import type { Usuario } from '../tipos';
+import { ErrorValidacion, validarEntero, validarListaBlanca } from '../validacion';
+import type { Rol, Usuario } from '../tipos';
 
-/**
- * Servicio de usuarios.
- *
- * -----------------------------------------------------------------------------
- * FALLA — Inyección SQL (OWASP A03:2021)
- * -----------------------------------------------------------------------------
- * La consulta del login concatena el usuario y la contraseña directamente
- * dentro del texto SQL. El motor de PostgreSQL interpreta las comillas y los
- * operadores que venga en la entrada, de modo que la condición se puede
- * reescribir por completo y devolver una fila válida sin conocer la clave.
- *
- * Además:
- *  - La contraseña se compara en texto plano (almacenamiento inseguro).
- *  - El mensaje de error distingue "usuario inexistente" de "contraseña
- *    incorrecta" (enumeración de usuarios).
- *  - No hay límite de intentos (fuerza bruta).
- *
- * Corrección: consultas parametrizadas (`WHERE username = $1 AND password = $2`
- * con bcrypt.compare), mensaje genérico de error, y rate limiting + bloqueo
- * temporal en el endpoint de login.
- * -----------------------------------------------------------------------------
- */
+export type UsuarioPublico = Omit<Usuario, 'password'>;
 
-/** Busca un usuario por nombre de usuario exacto (query parametrizada). */
+const SALT_ROUNDS = 12;
+const ROLES_PERMITIDOS: readonly Rol[] = ['admin', 'barista', 'mozo', 'cliente'];
+const CAMPOS_ACTUALIZABLES = new Set<string>(['username', 'password', 'rol', 'nombre']);
+
 export async function buscarPorUsername(username: string): Promise<Usuario | null> {
   const { rows } = await db.query<Usuario>(
     'SELECT * FROM usuarios WHERE username = $1',
-    [username]
+    [username],
   );
   return rows[0] || null;
 }
 
-/**
- * Autentica a un usuario comparando usuario y contraseña.
- * Devuelve el usuario o null.
- */
 export async function autenticar(username: string, password: string): Promise<Usuario | null> {
-  // FALLA: inyección SQL — la entrada del usuario se concatena en la consulta.
-  const sql = `SELECT * FROM usuarios WHERE username = '${username}' AND password = '${password}'`;
-  const { rows } = await db.query<Usuario>(sql);
-  return rows[0] || null;
+  const { rows } = await db.query<Usuario>(
+    'SELECT * FROM usuarios WHERE username = $1',
+    [username],
+  );
+  const usuario = rows[0];
+  if (!usuario) return null;
+
+  const coincide = await bcrypt.compare(password, usuario.password);
+  return coincide ? usuario : null;
 }
 
-/** Lista todos los usuarios (para el panel de administración). */
 export async function listar(): Promise<Usuario[]> {
   const { rows } = await db.query<Usuario>('SELECT * FROM usuarios ORDER BY id');
   return rows;
 }
 
-/**
- * Actualiza un usuario.
- * FALLA — Asignación masiva / escalada de privilegios: se actualiza el rol
- * sin verificar que quien llama tenga permiso para hacerlo.
- */
-export async function actualizar(id: number | string, cambios: Partial<Usuario>): Promise<Usuario | null> {
+export async function listarPublicos(): Promise<UsuarioPublico[]> {
+  const { rows } = await db.query<UsuarioPublico>(
+    'SELECT id, username, rol, nombre FROM usuarios ORDER BY id',
+  );
+  return rows;
+}
+
+export async function actualizar(
+  id: number | string,
+  cambios: Partial<Usuario>,
+): Promise<Usuario | null> {
+  const idValido = validarEntero(id, 1, 1_000_000_000, 'id', true);
+
   const campos: string[] = [];
   const valores: unknown[] = [];
   let i = 1;
+
   for (const [campo, valor] of Object.entries(cambios)) {
-    campos.push(`${campo} = $${i}`);
-    valores.push(valor);
+    if (valor === undefined) {
+      continue;
+    }
+
+    if (!CAMPOS_ACTUALIZABLES.has(campo)) {
+      throw new ErrorValidacion('Campo no permitido para actualización.');
+    }
+
+    if (campo === 'password') {
+      if (typeof valor !== 'string' || valor.length === 0) {
+        throw new ErrorValidacion('La contraseña no es válida.');
+      }
+      const hash = /^\$2[aby]\$\d{2}\$/.test(valor)
+        ? valor
+        : await bcrypt.hash(valor, SALT_ROUNDS);
+      campos.push(`password = $${i}`);
+      valores.push(hash);
+    } else if (campo === 'rol') {
+      if (typeof valor !== 'string') {
+        throw new ErrorValidacion('El rol debe ser un texto válido.');
+      }
+      const rolValido = validarListaBlanca(valor, ROLES_PERMITIDOS, 'rol');
+      campos.push(`rol = $${i}`);
+      valores.push(rolValido);
+    } else if (campo === 'username') {
+      if (typeof valor !== 'string' || !valor.trim()) {
+        throw new ErrorValidacion('El nombre de usuario no es válido.');
+      }
+      campos.push(`username = $${i}`);
+      valores.push(valor.trim());
+    } else if (campo === 'nombre') {
+      if (typeof valor !== 'string' || !valor.trim()) {
+        throw new ErrorValidacion('El nombre no es válido.');
+      }
+      campos.push(`nombre = $${i}`);
+      valores.push(valor.trim());
+    }
     i += 1;
   }
+
   if (campos.length === 0) return null;
-  valores.push(id);
+
+  valores.push(idValido);
   const { rows } = await db.query<Usuario>(
     `UPDATE usuarios SET ${campos.join(', ')} WHERE id = $${i} RETURNING *`,
-    valores
+    valores,
   );
   return rows[0] || null;
 }
 
-/** Cambia la contraseña de un usuario (se guarda en texto plano). */
+export async function cambiarRol(
+  id: number | string,
+  rol: string,
+): Promise<UsuarioPublico | null> {
+  const idValido = validarEntero(id, 1, 1_000_000_000, 'id', true);
+  const rolValido = validarListaBlanca(rol, ROLES_PERMITIDOS, 'rol');
+
+  const { rows } = await db.query<UsuarioPublico>(
+    'UPDATE usuarios SET rol = $1 WHERE id = $2 RETURNING id, username, rol, nombre',
+    [rolValido, idValido],
+  );
+  return rows[0] || null;
+}
+
 export async function cambiarPassword(id: number, nuevaPassword: string): Promise<Usuario | null> {
+  const idValido = validarEntero(id, 1, 1_000_000_000, 'id', true);
+  if (typeof nuevaPassword !== 'string' || nuevaPassword.length === 0) {
+    throw new ErrorValidacion('La contraseña no es válida.');
+  }
+
+  const hash = await bcrypt.hash(nuevaPassword, SALT_ROUNDS);
   const { rows } = await db.query<Usuario>(
     'UPDATE usuarios SET password = $1 WHERE id = $2 RETURNING *',
-    [nuevaPassword, id]
+    [hash, idValido],
   );
   return rows[0] || null;
 }

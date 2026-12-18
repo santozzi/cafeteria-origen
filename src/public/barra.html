@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Barra - Cafetería Origen</title>
+  <link rel="stylesheet" href="./css/estilos.css" />
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Cola de Barra</h1>
+      <p id="estado-actualizacion" aria-live="polite">Cargando pedidos...</p>
+    </header>
+
+    <section id="mensaje-error" role="alert" hidden></section>
+
+    <section aria-labelledby="titulo-pendientes">
+      <h2 id="titulo-pendientes">Pendientes</h2>
+      <div id="lista-pendientes"></div>
+    </section>
+
+    <section aria-labelledby="titulo-preparacion">
+      <h2 id="titulo-preparacion">En preparación</h2>
+      <div id="lista-preparacion"></div>
+    </section>
+  </main>
+
+  <script type="module" src="./js/barra.js"></script>
+</body>
+</html>
