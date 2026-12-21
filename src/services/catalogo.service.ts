@@ -1,5 +1,11 @@
 import * as db from '../db';
 import { calcularPrecio } from '../catalogo';
+import {
+  TIPOS_PERMITIDOS,
+  VARIEDADES_PERMITIDAS,
+  esValorPermitido,
+  parsearIdEntero,
+} from '../validacion';
 import type { DatosProducto, Producto, ProductoConPrecio } from '../tipos';
 
 /** Filtros del menú, tal como llegan en la query string. */
@@ -15,44 +21,54 @@ export type DatosProductoEntrada = Partial<DatosProducto> & { activo?: boolean }
 /** Id tal como llega en la URL (texto) o ya convertido. */
 type Id = number | string;
 
-/**
- * Servicio de catálogo.
- *
- * -----------------------------------------------------------------------------
- * FALLA — Inyección SQL (OWASP A03:2021)
- * -----------------------------------------------------------------------------
- * Los filtros del catálogo (tipo, variedad, búsqueda) se concatenan en el
- * texto SQL. Un valor con comillas rompe la consulta y permite modificar su
- * lógica: ampliar el conjunto de resultados, leer otras tablas mediante UNION
- * o incluso borrar datos.
- *
- * Corrección: consultas parametrizadas con $1, $2, ... y listas blancas
- * (validar que `tipo` sea uno de los valores conocidos antes de usarlo).
- * -----------------------------------------------------------------------------
- */
-
-/** Lista productos aplicando los filtros del menú. */
+/** Lista productos aplicando los filtros del menú de forma parametrizada. */
 export async function listar(filtros: FiltrosCatalogo = {}): Promise<ProductoConPrecio[]> {
   const { tipo, variedad, q } = filtros;
 
-  // FALLA: concatenación directa de entrada de usuario en la consulta.
-  let sql = 'SELECT * FROM productos WHERE activo = true';
-  if (tipo) sql += ` AND tipo = '${tipo}'`;
-  if (variedad) sql += ` AND variedad = '${variedad}'`;
-  if (q) {
-    sql += ` AND (nombre ILIKE '%${q}%' OR descripcion ILIKE '%${q}%')`;
-  }
-  sql += ' ORDER BY tipo, variedad NULLS FIRST, id';
+  const condiciones: string[] = ['activo = true'];
+  const valores: unknown[] = [];
 
-  const { rows } = await db.query<Producto>(sql);
+  if (tipo) {
+    if (!esValorPermitido(tipo, TIPOS_PERMITIDOS)) {
+      return [];
+    }
+    valores.push(tipo);
+    condiciones.push('tipo = $' + valores.length);
+  }
+
+  if (variedad) {
+    if (!esValorPermitido(variedad, VARIEDADES_PERMITIDAS)) {
+      return [];
+    }
+    valores.push(variedad);
+    condiciones.push('variedad = $' + valores.length);
+  }
+
+  if (typeof q === 'string' && q.trim() !== '') {
+    valores.push('%' + q.trim() + '%');
+    const indice = valores.length;
+    condiciones.push('(nombre ILIKE $' + indice + ' OR descripcion ILIKE $' + indice + ')');
+  }
+
+  const sql =
+    'SELECT * FROM productos WHERE ' +
+    condiciones.join(' AND ') +
+    ' ORDER BY tipo, variedad NULLS FIRST, id';
+
+  const { rows } = await db.query<Producto>(sql, valores);
 
   return rows.map((p) => ({ ...p, precio: calcularPrecio(p) }));
 }
 
-/** Obtiene un producto por id. */
+/** Obtiene un producto por id validando que sea un entero positivo. */
 export async function obtener(id: Id): Promise<ProductoConPrecio | null> {
-  // FALLA: inyección SQL en el id.
-  const { rows } = await db.query<Producto>(`SELECT * FROM productos WHERE id = '${id}'`);
+  const idValido = parsearIdEntero(id);
+  if (idValido === null) return null;
+
+  const { rows } = await db.query<Producto>(
+    'SELECT * FROM productos WHERE id = $1',
+    [idValido]
+  );
   if (!rows[0]) return null;
   return { ...rows[0], precio: calcularPrecio(rows[0]) };
 }
@@ -79,11 +95,14 @@ export async function crear(datos: DatosProductoEntrada): Promise<Producto> {
 
 /** Actualiza un producto. */
 export async function actualizar(id: Id, datos: DatosProductoEntrada): Promise<Producto | null> {
+  const idValido = parsearIdEntero(id);
+  if (idValido === null) return null;
+
   const { rows } = await db.query<Producto>(
     `UPDATE productos
         SET nombre = $1, tipo = $2, variedad = $3, tamano = $4, gramos = $5,
             precio_base = $6, precio_por_gramo = $7, descripcion = $8, activo = $9
-      WHERE id = $10
+      WHERE id = $10 AND activo = true
       RETURNING *`,
     [
       datos.nombre,
@@ -95,7 +114,7 @@ export async function actualizar(id: Id, datos: DatosProductoEntrada): Promise<P
       datos.precio_por_gramo ?? 0,
       datos.descripcion || '',
       datos.activo !== false,
-      id,
+      idValido,
     ]
   );
   return rows[0] || null;
@@ -103,17 +122,40 @@ export async function actualizar(id: Id, datos: DatosProductoEntrada): Promise<P
 
 /** Elimina (desactiva) un producto. */
 export async function eliminar(id: Id): Promise<Producto | null> {
+  const idValido = parsearIdEntero(id);
+  if (idValido === null) return null;
+
   const { rows } = await db.query<Producto>(
-    'UPDATE productos SET activo = false WHERE id = $1 RETURNING *',
-    [id]
+    'UPDATE productos SET activo = false WHERE id = $1 AND activo = true RETURNING *',
+    [idValido]
   );
   return rows[0] || null;
+}
+
+export class ProductoInvalido extends Error {}
+
+/** Valida el precio antes de escribir y conserva el formato de las operaciones REST. */
+export async function guardarConPrecio(datos: DatosProducto, id?: number): Promise<ProductoConPrecio | null> {
+  const precio = calcularPrecio(datos);
+  if (!Number.isInteger(precio) || precio < 0 || precio > 2_147_483_647) {
+    throw new ProductoInvalido('El precio final está fuera del rango permitido.');
+  }
+
+  try {
+    const producto = id === undefined ? await crear(datos) : await actualizar(id, datos);
+    return producto ? { ...producto, precio } : null;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === '23505') {
+      throw new ProductoInvalido('Ya existe un producto con ese nombre.');
+    }
+    throw error;
+  }
 }
 
 /** Lista las variedades disponibles en el catálogo. */
 export async function variedades(): Promise<string[]> {
   const { rows } = await db.query<{ variedad: string }>(
-    "SELECT DISTINCT variedad FROM productos WHERE variedad IS NOT NULL ORDER BY variedad"
+    'SELECT DISTINCT variedad FROM productos WHERE variedad IS NOT NULL ORDER BY variedad'
   );
   return rows.map((r) => r.variedad);
 }
